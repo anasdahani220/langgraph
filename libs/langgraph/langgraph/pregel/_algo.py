@@ -70,7 +70,7 @@ from langgraph.channels.base import BaseChannel
 from langgraph.channels.topic import Topic
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.constants import TAG_HIDDEN
-from langgraph.errors import NodeError
+from langgraph.errors import InvalidUpdateError, NodeError
 from langgraph.managed.base import ManagedValueMapping
 from langgraph.pregel._call import get_runnable_for_task, identifier
 from langgraph.pregel._io import read_channels
@@ -722,7 +722,9 @@ def prepare_single_task(
                             configurable={
                                 CONFIG_KEY_TASK_ID: task_id,
                                 # deque.extend is thread-safe
-                                CONFIG_KEY_SEND: writes.extend,
+                                CONFIG_KEY_SEND: partial(
+                                    _write_checked, writes, processes
+                                ),
                                 CONFIG_KEY_READ: partial(
                                     local_read,
                                     scratchpad,
@@ -938,6 +940,22 @@ def prepare_push_task_functional(
         return PregelTask(task_id, name, in_progress_task_path)
 
 
+def _write_checked(
+    writes: deque[tuple[str, Any]],
+    processes: Mapping[str, PregelNode],
+    values: Sequence[tuple[str, Any]],
+) -> None:
+    """Add a task's writes, rejecting a `Send` to a node that isn't in the graph.
+
+    Checked when the task writes, so the error is raised by the task that
+    sent it instead of the `Send` being dropped on the next step.
+    """
+    for chan, value in values:
+        if chan == TASKS and isinstance(value, Send) and value.node not in processes:
+            raise InvalidUpdateError(f"Invalid node name {value.node!r} in Send packet")
+    writes.extend(values)
+
+
 def prepare_push_task_send(
     task_path: tuple[str, tuple],
     # (PUSH, parent task path)
@@ -1074,7 +1092,7 @@ def prepare_push_task_send(
                 configurable={
                     CONFIG_KEY_TASK_ID: task_id,
                     # deque.extend is thread-safe
-                    CONFIG_KEY_SEND: writes.extend,
+                    CONFIG_KEY_SEND: partial(_write_checked, writes, processes),
                     CONFIG_KEY_READ: partial(
                         local_read,
                         scratchpad,
@@ -1221,7 +1239,7 @@ def prepare_node_error_handler_task(
             callbacks=manager.get_child(f"graph:step:{step}") if manager else None,
             configurable={
                 CONFIG_KEY_TASK_ID: task_id,
-                CONFIG_KEY_SEND: writes.extend,
+                CONFIG_KEY_SEND: partial(_write_checked, writes, processes),
                 CONFIG_KEY_READ: partial(
                     local_read,
                     scratchpad,
